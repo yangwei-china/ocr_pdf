@@ -1,0 +1,326 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+扫描证据 OCR 提取工具（纯本地运行，无需联网 / tesseract / poppler）
+
+依赖：pymupdf、rapidocr_onnxruntime（中英文均可识别，模型随包内置）
+      numpy（rapidocr 依赖，已随装）、openpyxl（可选，导出 .xlsx 表格用，缺省回落 CSV）
+
+用法：
+    python3 ocr_pdf.py 证据.pdf                  # 生成 证据.md
+    python3 ocr_pdf.py 证据.pdf --table          # 同时生成 证据.xlsx（扫描表格还原）
+    python3 ocr_pdf.py 证据文件夹/               # 递归扫文件夹内所有 pdf/图片，逐个生成 .md
+    python3 ocr_pdf.py a.pdf b.png c.jpg         # 批量处理多个文件
+    python3 ocr_pdf.py 证据.pdf --format txt      # 输出纯文本
+    python3 ocr_pdf.py 证据.pdf --dpi 300         # 扫描件建议 300
+    python3 ocr_pdf.py 证据.pdf --force-ocr       # 忽略已有文字层，整本重新 OCR
+    python3 ocr_pdf.py 证据.pdf -o 结果/           # 指定输出目录
+
+说明：
+    - 传文件夹会递归扫描其中所有 .pdf 与图片（png/jpg/...），在每个源文件旁生成同名 .md；
+      跳过隐藏文件（. 开头）与 AppleDouble（._ 开头）。
+    - PDF 页面若已有文字层（如法院电子送达的文书），默认直接取文字层，不 OCR，
+      更快更准；扫描件无文字层时自动落到 OCR。可用 --force-ocr 强制全量 OCR。
+    - 识别结果按「从上到下、从左到右」排序，保持阅读顺序。
+    - --table：对扫描页做表格还原——先按表格横竖线划分行列（带框线的银行流水最准），
+      无线条时按文字坐标聚类（最差兜底）。导出 .xlsx，每页一个工作表，方便核对金额。
+      仅 PDF 的扫描页参与表格还原；图片文件仍只出逐行文本。
+      金额、日期、账号等关键字段仍建议对照原件复核，OCR 存在识别误差。
+"""
+
+import argparse
+import bisect
+import sys
+from pathlib import Path
+
+import fitz  # pymupdf
+from rapidocr_onnxruntime import RapidOCR
+
+SUPPORTED_IMAGES = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp"}
+SUPPORTED_EXTS = SUPPORTED_IMAGES | {".pdf"}
+
+
+# ---------------------------------------------------------------- OCR 基础
+def sort_items(items):
+    """按阅读顺序（上→下，左→右）排序 OCR 结果。item = [box, text] 或 [box, text, score]"""
+    def key(item):
+        box = item[0]
+        ys = [p[1] for p in box]
+        xs = [p[0] for p in box]
+        return (round(min(ys)), round(min(xs)))
+    return sorted(items, key=key)
+
+
+def ocr_image_items(img_bytes, ocr):
+    """对一张图（PNG bytes）做 OCR，返回 [(box, text)]，无结果返回 []。"""
+    res, _ = ocr(img_bytes)
+    if not res:
+        return []
+    return [(item[0], item[1].strip()) for item in res if item[1].strip()]
+
+
+def ocr_image(img_bytes, ocr):
+    items = ocr_image_items(img_bytes, ocr)
+    return "\n".join(t for _b, t in sort_items(items))
+
+
+def page_text_layer(page, min_chars):
+    """返回该页文字层；若字数不足阈值视为扫描页，返回 None。"""
+    text = page.get_text("text").strip()
+    return text if len(text) >= min_chars else None
+
+
+# ---------------------------------------------------------------- 表格还原
+def _gray(pix):
+    import numpy as np
+    arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
+    if pix.n >= 3:
+        return arr[:, :, :3].mean(axis=2)
+    return arr[:, :, 0].astype(float)
+
+
+def _runs(mask):
+    """bool 一维数组的连续段 -> [(start, end)]（含端点）。"""
+    runs, i, n = [], 0, len(mask)
+    while i < n:
+        if mask[i]:
+            j = i
+            while j < n and mask[j]:
+                j += 1
+            runs.append((i, j - 1))
+            i = j
+        else:
+            i += 1
+    return runs
+
+
+def detect_grid(pix, h_frac=0.30, v_frac=0.25):
+    """检测表格横竖线，返回 (h_lines, v_lines)，各为排序后的 y / x 坐标（线中心）。"""
+    import numpy as np
+    gray = _gray(pix)
+    dark = gray < 128
+    h, w = dark.shape
+    h_mask = dark.sum(axis=1) >= h_frac * w
+    v_mask = dark.sum(axis=0) >= v_frac * h
+    h_lines = sorted(round((a + b) / 2) for a, b in _runs(h_mask))
+    v_lines = sorted(round((a + b) / 2) for a, b in _runs(v_mask))
+    return h_lines, v_lines
+
+
+def _center(box):
+    xs = [p[0] for p in box]
+    ys = [p[1] for p in box]
+    return sum(xs) / len(xs), sum(ys) / len(ys)
+
+
+def _height(box):
+    ys = [p[1] for p in box]
+    return max(ys) - min(ys)
+
+
+def _prune_empty(table):
+    """去掉全空行。"""
+    return [r for r in table if any(c.strip() for c in r)]
+
+
+def _build_by_lines(items, h_lines, v_lines):
+    h_lines, v_lines = sorted(h_lines), sorted(v_lines)
+    grid = {}
+    for box, text in items:
+        cx, cy = _center(box)
+        i = bisect.bisect_left(h_lines, cy) - 1
+        j = bisect.bisect_left(v_lines, cx) - 1
+        if 0 <= i < len(h_lines) - 1 and 0 <= j < len(v_lines) - 1:
+            grid.setdefault((i, j), []).append(text)
+    nrows, ncols = len(h_lines) - 1, len(v_lines) - 1
+    table = [[" ".join(grid.get((i, j), [])) for j in range(ncols)] for i in range(nrows)]
+    return _prune_empty(table)
+
+
+def _cluster(vals, tol):
+    groups = []
+    for v in sorted(vals):
+        if groups and v - groups[-1][-1] <= tol:
+            groups[-1].append(v)
+        else:
+            groups.append([v])
+    return [sum(g) / len(g) for g in groups]
+
+
+def _build_by_cluster(items):
+    if not items:
+        return []
+    med_h = sorted(_height(b) for b, _t in items)[len(items) // 2] or 10
+    col_c = _cluster([_center(b)[0] for b, _t in items], tol=med_h * 0.8)
+    if len(col_c) < 2:  # 只有一列，不成表格
+        return []
+    row_c = _cluster([_center(b)[1] for b, _t in items], tol=med_h * 0.7)
+    grid = {}
+    for box, text in items:
+        cx, cy = _center(box)
+        j = min(range(len(col_c)), key=lambda k: abs(col_c[k] - cx))
+        i = min(range(len(row_c)), key=lambda k: abs(row_c[k] - cy))
+        grid.setdefault((i, j), []).append(text)
+    table = [[" ".join(grid.get((i, j), [])) for j in range(len(col_c))] for i in range(len(row_c))]
+    return _prune_empty(table)
+
+
+def build_table(items, pix):
+    """对一页的 OCR 结果 + 渲染图重建表格，返回行列表；无表格返回 []。"""
+    h_lines, v_lines = detect_grid(pix)
+    if len(h_lines) >= 4 and len(v_lines) >= 2:
+        return _build_by_lines(items, h_lines, v_lines)
+    return _build_by_cluster(items)
+
+
+# ---------------------------------------------------------------- 文件提取
+def render_and_ocr(page, ocr, dpi, want_table):
+    matrix = fitz.Matrix(dpi / 72.0, dpi / 72.0)
+    pix = page.get_pixmap(matrix=matrix)
+    items = ocr_image_items(pix.tobytes("png"), ocr)
+    text = "\n".join(t for _b, t in sort_items(items))
+    table = build_table(items, pix) if want_table else None
+    return text, table
+
+
+def extract_pdf(path, ocr, dpi, min_chars, force_ocr, verbose, want_table):
+    pages = []
+    doc = fitz.open(str(path))
+    if doc.needs_pass:
+        return [(1, "[文件有密码保护，无法提取]", "protected", None)]
+    try:
+        for i, page in enumerate(doc, start=1):
+            text = page_text_layer(page, min_chars) if not force_ocr else None
+            if text is not None:
+                pages.append((i, text, "text", None))
+            else:
+                t, table = render_and_ocr(page, ocr, dpi, want_table)
+                pages.append((i, t, "ocr", table))
+    finally:
+        doc.close()
+
+    if verbose:
+        for i, _t, how, _tb in pages:
+            print(f"  第 {i} 页: {how}", file=sys.stderr)
+    return pages
+
+
+def extract_image(path, ocr):
+    return [(1, ocr_image(path.read_bytes(), ocr), "ocr", None)]
+
+
+def render_markdown(stem, pages):
+    out = [f"# {stem}\n"]
+    for i, text, _how, _tb in pages:
+        out.append(f"## 第 {i} 页\n\n{text}\n")
+    return "\n".join(out)
+
+
+def render_txt(stem, pages):
+    out = [stem]
+    for i, text, _how, _tb in pages:
+        out.append(f"\n===== 第 {i} 页 =====\n{text}")
+    return "\n".join(out)
+
+
+def collect_files(paths):
+    files = []
+    for s in paths:
+        p = Path(s)
+        if not p.exists():
+            print(f"[跳过] 路径不存在: {s}", file=sys.stderr)
+            continue
+        if p.is_dir():
+            for f in p.rglob("*"):
+                if not f.is_file():
+                    continue
+                if f.name.startswith("."):
+                    continue
+                if f.suffix.lower() in SUPPORTED_EXTS:
+                    files.append(f)
+        elif p.suffix.lower() in SUPPORTED_EXTS:
+            files.append(p)
+        else:
+            print(f"[跳过] 不支持的类型: {s}", file=sys.stderr)
+    return sorted(set(files), key=str)
+
+
+# ---------------------------------------------------------------- 表格输出
+def write_xlsx(path, tables):
+    from openpyxl import Workbook
+    wb = Workbook()
+    wb.remove(wb.active)
+    for page_no, rows in tables:
+        ws = wb.create_sheet(title=f"第{page_no}页")
+        for r in rows:
+            ws.append(r)
+    wb.save(path)
+
+
+def write_csv(path, tables):
+    import csv as _csv
+    with open(path, "w", newline="", encoding="utf-8-sig") as f:
+        w = _csv.writer(f)
+        for page_no, rows in tables:
+            w.writerow([f"===== 第{page_no}页 ====="])
+            for r in rows:
+                w.writerow(r)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="扫描证据 PDF/图片 OCR 提取（支持文件夹递归、表格还原）")
+    ap.add_argument("files", nargs="+", help="PDF、图片或文件夹路径，支持多个")
+    ap.add_argument("-o", "--output-dir", default=None, help="输出目录，默认与源文件同目录")
+    ap.add_argument("--format", choices=["md", "txt"], default="md", help="输出格式（默认 md）")
+    ap.add_argument("--dpi", type=int, default=300, help="渲染分辨率（默认 300，扫描件建议 300）")
+    ap.add_argument("--min-chars", type=int, default=20,
+                    help="文字层字数阈值，低于此值视为扫描页走 OCR（默认 20）")
+    ap.add_argument("--force-ocr", action="store_true", help="忽略已有文字层，全部重新 OCR")
+    ap.add_argument("--table", action="store_true", help="对扫描页做表格还原，导出 .xlsx（每页一个工作表）")
+    ap.add_argument("-v", "--verbose", action="store_true", help="打印每页处理方式")
+    args = ap.parse_args()
+
+    ocr = RapidOCR()
+    files = collect_files(args.files)
+    if not files:
+        print("[完成] 没有找到可处理的 PDF 或图片文件。", file=sys.stderr)
+        return
+
+    for f in files:
+        if f.suffix.lower() == ".pdf":
+            pages = extract_pdf(f, ocr, args.dpi, args.min_chars,
+                                args.force_ocr, args.verbose, args.table)
+        else:
+            pages = extract_image(f, ocr)
+
+        stem = f.stem
+        if args.format == "md":
+            body = render_markdown(stem, pages)
+            suffix = ".md"
+        else:
+            body = render_txt(stem, pages)
+            suffix = ".txt"
+
+        out_dir = Path(args.output_dir) if args.output_dir else f.parent
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_path = out_dir / f"{stem}{suffix}"
+        out_path.write_text(body, encoding="utf-8")
+        print(f"[完成] {f.name} -> {out_path}（{len(pages)} 页）")
+
+        if args.table:
+            tables = [(i, tb) for i, _t, _h, tb in pages if tb]
+            if tables:
+                xlsx_path = out_dir / f"{stem}.xlsx"
+                try:
+                    write_xlsx(xlsx_path, tables)
+                    print(f"[表格] {f.name} -> {xlsx_path}（{len(tables)} 页表格）")
+                except ImportError:
+                    csv_path = out_dir / f"{stem}.csv"
+                    write_csv(csv_path, tables)
+                    print(f"[表格] {f.name} -> {csv_path}（未装 openpyxl，导出 CSV）")
+            elif args.verbose:
+                print(f"[表格] {f.name}: 未检测到可还原的表格，跳过 .xlsx", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()
